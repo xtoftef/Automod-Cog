@@ -5,7 +5,8 @@ import discord
 from src.automod_models import (
     BaseAutomodComponentConfig,
     AutomodResponse,
-    BaseAutomodMemoryManager, 
+    AutomodAlert,
+    BaseAutomodMemoryManager,
     BaseAutomodComponent,
 )
 
@@ -102,7 +103,10 @@ class AutomodEngine():
     ) -> AutomodResponse:
         """Functions as a routing to the different components. The engine routes to the respective set of automods assigned to a guild.
         Then the automods themselves route according to channel.
-        Returns the first positive flag response"""
+        Every component (or only those in component_keys) processes the message in priority order, so they all keep an accurate memory.
+        If several components flag it, the highest priority one is returned and the others are listed as overridden.
+        If the returned response deletes the message, all the components are alerted right away."""
+        from config import get_component_priority
 
         guild = message.guild
         if not guild: return AutomodResponse(False, "Message was not received from guild", None, None)
@@ -111,15 +115,36 @@ class AutomodEngine():
         automod_component_dict = self.cache.get(str(guild.id), None)
         if not automod_component_dict: return AutomodResponse(False, "Guild has no automod component running...", None, None)
 
-
-        for _, component in automod_component_dict.items():
-            if component_keys is not None and component.COMPONENT_KEY not in component_keys:
+        flagged_responses : list[AutomodResponse] = []
+        for component_key, component in sorted(automod_component_dict.items(), key=lambda item: get_component_priority(item[0])):
+            if component_keys is not None and component_key not in component_keys:
                 continue
             response = await component.process_message(guild, message.channel, message)
             if response.flagged:
-                return response
+                response.component_key = component_key
+                flagged_responses.append(response)
 
-        return AutomodResponse(False, "No automod component was triggered", None, None)
+        if not flagged_responses:
+            return AutomodResponse(False, "No automod component was triggered", None, None)
+
+        chosen_response = flagged_responses[0] # highest priority, thanks to the sorting
+        chosen_response.overridden_components = [response.component_key for response in flagged_responses[1:] if response.component_key]
+
+        # Alert before the cog deletes the message: other messages may be processed while the deletion request is awaited.
+        if chosen_response.has_delete_action():
+            self.alert_message_deleted(str(guild.id), str(message.channel.id), [str(message.id)], chosen_response.component_key or "engine")
+
+        return chosen_response
+
+    def send_alert(self, guild_id: str, alert: AutomodAlert) -> None:
+        "Sends an alert to every component of a guild. Components not watching the channel ignore it."
+        for component in self.cache.get(guild_id, {}).values():
+            component.handle_alert(alert)
+
+    def alert_message_deleted(self, guild_id: str, channel_id: str, message_ids: list[str], source: str = "external") -> None:
+        """Tells the components of a guild that messages were deleted, so they get removed from their memory.
+        source is the component key that deleted them, or 'external' for deletions done outside of the automod."""
+        self.send_alert(guild_id, AutomodAlert('message_deleted', channel_id, tuple(message_ids), source))
 
     def get_edit_relevant_component_keys(self, message: Message) -> set[str]:
         """Find enabled components that may flag a message after a later edit."""

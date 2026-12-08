@@ -27,6 +27,7 @@ class ComponentDict(TypedDict):
     config_type : type[BaseAutomodComponentConfig]
     component_type : type[BaseAutomodComponent]
     modal_type : type[BaseComponentSpecificModal]
+    priority : int # Internal rank, 1 = highest. Decides which component handles a message flagged by several components.
 
 
 # =============================================================================
@@ -43,18 +44,21 @@ ENGINE_CONFIG : EngineConfigDict = {
     "components" : {
         "image_rate_limiter" : {
             "activate" : True, # Set to false to prevent the automod engine from loading this config
+            "priority" : 2, # Unique rank, 1 = highest priority
             "config_type" : ImageRateLimiterComponentConfig,
             "component_type" : ImageRateLimiterComponent,
             "modal_type" : EditImageRateLimiterSpecificModal 
         },
         "reply_chain_prevention" : {
             "activate" : True,
+            "priority" : 1,
             "config_type" : ReplyChainPreventionComponentConfig,
             "component_type" : ReplyChainPreventionComponent,
             "modal_type" : EditChainPreventionSpecificModal
         },
         "periodic_attachment_limiter" : {
             "activate" : True,
+            "priority" : 3,
             "config_type" : PeriodicAttachmentLimitComponentConfig,
             "component_type": PeriodicAttachmentLimiterComponent,
             "modal_type": EditPeriodicAttachmentLimiterSpecificModal
@@ -107,3 +111,28 @@ def verify_key_matching(components: dict[str, ComponentDict]):
 
 verify_key_matching(ENGINE_CONFIG["components"]) # leaving this there, though it might need to be moved somewhere more reliable to 
 # actually do the validation BEFORE the bot is even fired.
+
+LOWEST_PRIORITY = float("inf") # given to unknown components, so they always come last
+
+def get_component_priority(component_key: str) -> int | float:
+    "Returns the priority rank of a component (1 = highest). Unknown components get LOWEST_PRIORITY."
+    component_dict = ENGINE_CONFIG["components"].get(component_key)
+    return component_dict["priority"] if component_dict else LOWEST_PRIORITY
+
+def verify_priorities(components: dict[str, ComponentDict]):
+    "Checks that every component has a valid priority rank of its own, so the engine never has to pick between equal ranks."
+    seen : dict[int, str] = {}
+    problems = []
+    for component_key, component_dict in components.items():
+        priority = component_dict.get("priority")
+        if type(priority) is not int or priority < 1:
+            problems.append(f"{component_key} needs a \"priority\" key set to a positive integer (got {priority!r})")
+            continue
+        if priority in seen:
+            problems.append(f"{seen[priority]} and {component_key} both have priority {priority}")
+        seen[priority] = component_key
+
+    if problems:
+        raise ValueError("Invalid component priorities in ENGINE_CONFIG:\n" + "\n".join(problems))
+
+verify_priorities(ENGINE_CONFIG["components"])

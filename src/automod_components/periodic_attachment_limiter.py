@@ -130,14 +130,28 @@ class ChannelPeriodicAttachmentTracker(BaseChannelManager):
     def __init__(self, channel_id: str, config: PeriodicAttachmentLimitComponentConfig):
         super().__init__(channel_id, config)
         self.config: PeriodicAttachmentLimitComponentConfig
-        self.users: OrderedDict[str, int] = OrderedDict() # user_id -> attachment_count
+        self.users: OrderedDict[str, set[str]] = OrderedDict() # user_id -> ids of the counted media messages
+        self.message_authors: dict[str, str] = {} # message_id -> user_id, so a deleted message can be uncounted
         self.next_refresh = time.time() + (self.config.period_duration_minutes * 60) 
 
     def _reset_counter(self) -> None:
         """Refreshes the counter for all users"""
-        self.users: OrderedDict[str, int] = OrderedDict()
+        self.users: OrderedDict[str, set[str]] = OrderedDict()
+        self.message_authors: dict[str, str] = {}
 
-    def process_message(self, user_id: str ,is_immune: bool) -> bool:
+    def forget_message(self, message_id: str) -> bool:
+        "Uncounts a deleted message, giving the user that attachment back."
+        user_id = self.message_authors.pop(message_id, None)
+        if user_id is None:
+            return False
+        user_messages = self.users.get(user_id)
+        if user_messages is not None:
+            user_messages.discard(message_id)
+            if not user_messages:
+                del self.users[user_id]
+        return True
+
+    def process_message(self, message_id: str, user_id: str ,is_immune: bool) -> bool:
         """Processes an incoming media message.
 
         Returns True if the user's message exceeds the attachment limit (should be blocked), False otherwise.
@@ -148,14 +162,18 @@ class ChannelPeriodicAttachmentTracker(BaseChannelManager):
             self.next_refresh = time.time() + (self.config.period_duration_minutes * 60) 
 
 
-        user_count = self.users.get(user_id, 0)
+        if message_id in self.message_authors:
+            return False # already counted (e.g. the message got processed again after an edit)
 
-        if user_count >= self.config.attachment_limit_count and not is_immune:
-            return True
+        user_messages = self.users.get(user_id, set())
+
+        if len(user_messages) >= self.config.attachment_limit_count and not is_immune:
+            return True # Blocked messages are not counted, see the alert system in BasicDocumentation.md
         else:
             # NOTE: still increment count even for immune users, it could be helpful in the future for auditing
-            user_count += 1
-            self.users[user_id] = user_count
+            user_messages.add(message_id)
+            self.users[user_id] = user_messages
+            self.message_authors[message_id] = user_id
             return False
 
 
@@ -300,6 +318,7 @@ class PeriodicAttachmentLimiterComponent(
             return AutomodResponse(False, "Message has no media", None, None)
 
         has_triggered = channel_manager.process_message(
+            str(message.id),
             str(message.author.id),
             is_immune
         )

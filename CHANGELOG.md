@@ -1,5 +1,52 @@
 # Changelog
 
+### LAST UPDATE DATE: 08/12/2026
+
+## Added the alert/priority system
+
+This update adds the alert/priority system planned in [checkpoint.md](/dev_notes/checkpoint.md). Details are in [BasicDocumentation.md](/dev_notes/BasicDocumentation.md), under "Priority system" and "Alert system".
+- **Priority system**: each component now has an internal priority rank in `ENGINE_CONFIG` (1 = highest). Every component processes every message, in priority order, so they all keep an accurate memory of the channel. When several components flag the same message, only the highest priority one is acted on, and the others are listed in the automod log as overridden. Previously, the first component to flag a message won and the remaining components never saw the message.
+- **Alert system**: when a message gets deleted (by the automod, a moderator, the user or another bot), the engine alerts the guild's components so they remove it from their runtime memory. Before this, a deleted message kept counting, for example in the image rate limiter's window, in a reply chain, or toward a user's periodic attachment limit.
+- Current ranks: `reply_chain_prevention` = 1, `image_rate_limiter` = 2, `periodic_attachment_limiter` = 3.
+- Rule for components: never record a message you flag (all current components already follow it).
+- Known limit: if the bot fails to delete a flagged message (missing permissions), the components have already forgotten it.
+
+## Modified Files:
+### [automod_cog.py](/automod_cog.py)
+- Added the `on_raw_message_delete` and `on_raw_bulk_message_delete` listeners. They alert the components and drop deleted messages from `pending_edit_messages`. Raw events also fire for messages that are no longer in the bot's message cache.
+- The automod log reason now includes the component key that flagged the message and the overridden (lower priority) components, if any.
+
+### [config.py](/config.py)
+- Added a `priority` field to `ComponentDict`, and a rank to each component in `ENGINE_CONFIG`.
+- Added `get_component_priority()` and `LOWEST_PRIORITY` (given to unknown components).
+- Added `verify_priorities()`, called when the file is loaded. Raises a clear error if a component is missing its `priority` key, has an invalid one, or shares its rank with another component.
+
+### [src/automod_engine.py](/src/automod_engine.py)
+- `engine_process_message` now runs the components (or only those in `component_keys`, for edits) in priority order, picks the highest priority flag and lists the others in `overridden_components`. If the chosen response has an enabled delete action, all the components are alerted.
+- Added `send_alert()` and `alert_message_deleted()`.
+
+### [src/automod_models.py](/src/automod_models.py)
+- `AutomodResponse`: added the `component_key` and `overridden_components` attributes, and the `has_delete_action()` method.
+- Added the `AutomodAlert` dataclass.
+- `BaseChannelManager`: added the abstract method `forget_message(message_id)`. Managers that don't remember messages can simply return `False`.
+- `BaseAutomodComponent`: added `handle_alert()`, which routes deletion alerts to the right channel manager.
+
+### [src/automod_components/image_rate_limiter.py](/src/automod_components/image_rate_limiter.py)
+- The window now stores `(timestamp, message_id, has_image)` instead of `(timestamp, has_image)`, so a specific message can be removed. `process_message` now takes the message id.
+- Added `forget_message()`.
+
+### [src/automod_components/reply_chain_prevention.py](/src/automod_components/reply_chain_prevention.py)
+- Added `forget_message()`. New replies to a deleted message start a new chain. Messages that were already replying to it keep their depth.
+
+### [src/automod_components/periodic_attachment_limiter.py](/src/automod_components/periodic_attachment_limiter.py)
+- `ChannelPeriodicAttachmentTracker` now stores the ids of the counted messages per user (`users`: user_id -> set of message ids) plus `message_authors` (message_id -> user_id), instead of a plain count. The limit check uses the number of stored ids.
+- `process_message` now takes the message id, and ignores a message that was already counted (e.g. processed again after an edit).
+- Added `forget_message()`. A deleted message gives the user that attachment back. Works with `share_quota_across_channels` too, since every channel points to the shared tracker.
+
+### Documentation
+- [BasicDocumentation.md](/dev_notes/BasicDocumentation.md): added the "Priority system" and "Alert system" sections, updated the engine description, and noted that `forget_message` is the one required method for channel managers.
+- [checkpoint.md](/dev_notes/checkpoint.md): marked the alert/priority system as implemented.
+
 ### LAST UPDATE DATE: 02/11/2026 (previous commit was documented elsewhere and skipped in the changelog)
 
 ## Added Periodic Attachment Limiter component implementation + message_edit handling

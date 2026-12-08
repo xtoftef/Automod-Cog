@@ -123,6 +123,11 @@ class ChannelReplyChainTracker(BaseChannelManager):
         while self.chains and (now - next(iter(self.chains.values()))[0]) > self.config.duration:
             self.chains.popitem(last=False)
 
+    def forget_message(self, message_id: str) -> bool:
+        """Removes a deleted message from the chains. Replies to it start a new chain afterwards,
+        messages already replying to it keep their depth."""
+        return self.chains.pop(message_id, None) is not None
+
     def process_message(self, message_id: str, replied_to_id: str | None, is_immune: bool) -> bool:
         """Processes an incoming media message.
 

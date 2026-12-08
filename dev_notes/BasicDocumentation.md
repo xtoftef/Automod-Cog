@@ -72,7 +72,8 @@ There's also a `dummy-config-view` command that's to be used purely for testing.
 Heading to [automod_engine.py](/automod_engine.py).
 Now, this is essentially the heart of the entire system. The whole bot relies on this to function as intended. The engine does the following:
 - Keep all of the active automods for each server in a cache
-- processes the messages by routing them to the automod component assigned to a specific server. (It essentially just doesn't handle the messag processing itself, it routes it to the dedicated experts that need to process that message and return a conclusion). Now, it can happen that a message flags multiple automods, in that event, I believe it's just the first come first served rule that happens. Though in the future, I might add an automod component priority system, which basically will work about the same way, except we reorder the responses in terms of priority and take the first positive flag.
+- processes the messages by routing them to the automod component assigned to a specific server. (It essentially just doesn't handle the messag processing itself, it routes it to the dedicated experts that need to process that message and return a conclusion). Every component processes every message, so they all keep an accurate memory of the channel (see the priority system below).
+- Sends alerts to the components (see the alert system below).
 - Interacts directly with the memory manager to retrieve data and also add/update data to the persistent memory.
 
 ```py
@@ -96,6 +97,22 @@ You'll notice that we have a `self.cache` attribute, this basically holds all th
 It might seem very foreign for now, since I need to explain more on the components, configs and base classes, which I will cover shortly.
 
 But essentially, think of the engine has a massive router that routes messages to the concerned automod components and is the bridge between the interface, storage/memory and processing. It's the crossroad of the system.
+
+## Priority system
+Each component has a `priority` rank in `ENGINE_CONFIG` ([config.py](/config.py)), 1 being the highest. Ranks must be unique positive integers, `verify_priorities` raises an error at startup otherwise (including when the key is missing). It's an internal ranking, server admins can't change it.
+`engine_process_message` runs the components in priority order and collects every positive flag. The highest priority one is the response returned to the cog: its `component_key` is set, and the other components that flagged the message are listed in `overridden_components`. Both show up in the automod log. Only the chosen response's actions are performed, so the rank decides which actions (delete, timeout, DM...) apply when several components flag the same message.
+Current ranks: `reply_chain_prevention` = 1, `image_rate_limiter` = 2, `periodic_attachment_limiter` = 3. When adding a component, pick a free rank.
+When a message is processed again after an edit, only the components passed in `component_keys` run, still in priority order.
+
+## Alert system
+Components remember messages in their channel managers (the image window, the reply chains, the per-user attachment counts...). When a message gets deleted, they must forget it, otherwise a deleted message keeps counting (e.g. the periodic attachment limiter deletes a message that the image rate limiter had already counted).
+- An alert is an `AutomodAlert` ([automod_models.py](/src/automod_models.py)): `kind` (only `'message_deleted'` for now), `channel_id`, `message_ids` and `source` (component key, or `'external'`).
+- `engine.send_alert(guild_id, alert)` sends it to every component of the guild. `BaseAutomodComponent.handle_alert` routes a deletion to the channel's manager, which calls `forget_message(message_id)`. Components not watching the channel ignore it.
+- When the chosen response contains an enabled `DeleteAction`, the engine alerts all the components right away, before the cog actually deletes the message (other messages can be processed while the deletion request is awaited). If the delete action is disabled, no alert is sent, since the message stays in the channel.
+- The cog's `on_raw_message_delete` and `on_raw_bulk_message_delete` listeners alert the components for deletions made by moderators, users or other bots, and stop waiting for edits of the deleted messages. The automod's own deletions also land there, which does nothing since the message was already forgotten.
+- **Rule for components: never record a message you flag.** The alert only reaches messages a component remembers, so a component that changed its state when flagging (e.g. counting the message toward a limit) would keep counting a message that got deleted. All current components follow this rule.
+- A user deleting their own media message gets that attachment back in the periodic attachment limiter, since the message is no longer in the channel.
+- Known limit: if the bot fails to delete a flagged message (missing permissions), the components already forgot it.
 
 # automod_models.py
 
@@ -155,7 +172,7 @@ IMPORTANT: You'll see there's a `CONFIG_KEY` class variable. Any implementation 
 ## `BaseChannelManager`
 Technically, it's not a complicated class to understand. This is an abstract class that all the specific channel manager implementations associated to their respective automod component must inherit from. The channel manager is the actual logic/algorithm that determines whether a message flags the automod or not. They don't care where the message came from, they only keep track of the state of the automod and whether or not an incoming message violates the criteria.
 
-The exact methods that you will need to implement that class is up to you, since different automods will have different criteria.
+The exact methods that you will need to implement that class is up to you, since different automods will have different criteria. The only required one is `forget_message(message_id)`, called by the alert system when a message is deleted. A manager that doesn't remember messages can simply return `False`.
 
 ## `BaseAutomodMemoryManager`
 This is an abstract class that defines methods that the engine will call to interact with the persistent storage. Whether you use a JSON based storage or a database, the engine does not care. That's the advantage of this abstract class. Currently there's only a JSON implementation, but later on we might move to a database, and the migration will not require any change to the engine's logic. 

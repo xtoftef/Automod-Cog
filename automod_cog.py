@@ -91,6 +91,27 @@ class AutomodCog(commands.Cog):
             logger.debug("Flagged an automod. Handling response.")
             await self._handle_automod_response(response, message)
 
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        """Alerts the automod components when a message is deleted (moderator, user, other bot...).
+        Raw event so it also fires for messages that are no longer in the bot's message cache.
+        Deletions made by the automod itself also land here, the components simply ignore messages they already forgot."""
+        self.pending_edit_messages.pop(payload.message_id, None) # a deleted message can't be edited anymore
+        if payload.guild_id is None:
+            return
+        self.automod_engine.alert_message_deleted(str(payload.guild_id), str(payload.channel_id), [str(payload.message_id)])
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        "Same as on_raw_message_delete, for purges."
+        for message_id in payload.message_ids:
+            self.pending_edit_messages.pop(message_id, None)
+        if payload.guild_id is None:
+            return
+        self.automod_engine.alert_message_deleted(
+            str(payload.guild_id), str(payload.channel_id), [str(message_id) for message_id in payload.message_ids]
+        )
+
     def _prune_pending_edit_messages(self) -> None:
         now = time.monotonic()
         while (
@@ -218,10 +239,16 @@ class AutomodCog(commands.Cog):
             if not isinstance(log_channel, discord.TextChannel):
                 log_channel = None
 
+        reason = response.reason
+        if response.component_key:
+            reason += f" (`{response.component_key}`)"
+        if response.overridden_components:
+            reason += "\nAlso flagged by (lower priority): " + ", ".join(f"`{key}`" for key in response.overridden_components)
+
         log_data = AutomodLog(
             message_object= message,
             log_channel= log_channel,
-            reason= response.reason,
+            reason= reason,
             dm_success = ((True if dm_action else False), dm_action),
             message_success= ((True if message_action else False), message_action),
             timeout_success= ((True if timeout_action else False), timeout_action),

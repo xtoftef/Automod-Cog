@@ -24,7 +24,26 @@ class AutomodResponse:
     actions : list[BotAction] | None # Actions that the bot should perform regarding the flagged message/user
     log_to : str | None # Channel ID
     response_values: dict[str, str | int | float] = field(default_factory=dict)
-    
+    component_key : str | None = None # Component that produced the response (set by the engine)
+    overridden_components : list[str] = field(default_factory=list) # Lower priority components that also flagged the message
+
+    def has_delete_action(self) -> bool:
+        "True if the response contains an enabled delete action."
+        return any(action.action_type == 'delete' and action.enabled for action in (self.actions or []))
+
+@dataclass
+class AutomodAlert:
+    """Alert sent by the engine to the automod components so their runtime memory stays in sync with the channel.
+    Attributes:
+        kind : What happened. Only message deletions for now, new kinds can be added later.
+        channel_id : Channel where it happened
+        message_ids : Messages concerned (several for bulk deletions)
+        source : Component key that caused it, or 'external' (moderator, user, other bot...)"""
+    kind : Literal['message_deleted']
+    channel_id : str
+    message_ids : tuple[str, ...]
+    source : str
+
 @dataclass
 class AutomodLog:
     "Wrapper for the data shown in a log"
@@ -260,6 +279,11 @@ class BaseChannelManager(ABC):
         self.channel_id = channel_id
         self.config = config
 
+    @abstractmethod
+    def forget_message(self, message_id: str) -> bool:
+        """Removes a message from the manager's runtime memory (called when the message got deleted).
+        Returns True if the message was remembered. Managers that don't remember messages simply return False."""
+
 ManagerT = TypeVar("ManagerT", bound=BaseChannelManager)
 
 class BaseAutomodMemoryManager(ABC):
@@ -372,6 +396,15 @@ class BaseAutomodComponent(ABC, Generic[ManagerT, ConfigT]):
     def should_reprocess_on_edit(self, message: Message) -> bool:
         """Return whether an edit could make this component flag the message."""
         return False
+
+    def handle_alert(self, alert: AutomodAlert) -> None:
+        "Reacts to an alert sent by the engine. Unknown alert kinds are ignored."
+        if alert.kind == 'message_deleted':
+            channel_manager = self.get_manager(alert.channel_id)
+            if channel_manager is None:
+                return # channel not watched by this component
+            for message_id in alert.message_ids:
+                channel_manager.forget_message(message_id)
 
     async def process_message(self, guild: Guild, channel: GuildChannel, message: Message) -> AutomodResponse:
         "Runs shared validity checks before dispatching to the component-specific handler."

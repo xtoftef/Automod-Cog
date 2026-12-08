@@ -117,7 +117,7 @@ class ChannelMessageWindowLimiter(BaseChannelManager):
     def __init__(self, channel_id: str, config: ImageRateLimiterComponentConfig):
         super().__init__(channel_id, config)
         self.config: ImageRateLimiterComponentConfig
-        self.queue = deque()  # Stores tuples of (timestamp, has_image)
+        self.queue: deque[tuple[float, str, bool]] = deque()  # Stores tuples of (timestamp, message_id, has_image)
 
     def _evict_expired(self) -> None:
 
@@ -126,7 +126,15 @@ class ChannelMessageWindowLimiter(BaseChannelManager):
         while self.queue and (now - self.queue[0][0]) > self.config.duration:
             self.queue.popleft()
 
-    def process_message(self, has_image: bool) -> bool:
+    def forget_message(self, message_id: str) -> bool:
+        "Removes a deleted message from the window."
+        for entry in self.queue:
+            if entry[1] == message_id:
+                self.queue.remove(entry)
+                return True
+        return False
+
+    def process_message(self, message_id: str, has_image: bool) -> bool:
 
         """Processes an incoming message.
 
@@ -135,11 +143,11 @@ class ChannelMessageWindowLimiter(BaseChannelManager):
         self._evict_expired()
 
         if has_image:
-            current_images = sum(1 for _, img in self.queue if img)
+            current_images = sum(1 for _, _, img in self.queue if img)
             if current_images >= self.config.max_images:
                 return True  # Limit reached
 
-        self.queue.append((time.time(), has_image))
+        self.queue.append((time.time(), message_id, has_image))
 
         if len(self.queue) > self.config.window_size:
             self.queue.popleft()
@@ -206,7 +214,7 @@ class ImageRateLimiterComponent(
         if is_immune:
             return AutomodResponse(False, "User has an immunity role", None, None)
 
-        has_triggered = channel_manager.process_message(has_image)
+        has_triggered = channel_manager.process_message(str(message.id), has_image)
 
         # Response if user is not immune and tripped the automod
         if has_triggered:
